@@ -25,3 +25,7 @@ frontend/dist/
 .venv-pyodide-test/
 python_modules/
 pylock.toml
+# Cloudflare local secrets
+.dev.vars
+.dev.vars.*firebase-service-account.json
+.deploy/

@@ -1,8 +1,10 @@
+
 name: HealthCareAI - Validate and Deploy
 
 on:
   push:
     branches: [main]
+
   workflow_dispatch:
     inputs:
       deploy:
@@ -23,6 +25,7 @@ jobs:
     name: Build and validate
     runs-on: ubuntu-latest
     timeout-minutes: 30
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -45,7 +48,7 @@ jobs:
         run: npm --prefix frontend run build
 
       - name: Install Python dependencies
-        run: uv sync --group dev
+        run: uv sync --locked --group dev
 
       - name: Vendor Python dependencies for Workers
         run: uv run pywrangler sync
@@ -67,6 +70,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: production
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -92,7 +96,7 @@ jobs:
         run: npm --prefix frontend run build
 
       - name: Install Python Worker dependencies
-        run: uv sync --group dev
+        run: uv sync --locked --group dev
 
       - name: Vendor Python dependencies for Workers
         run: uv run pywrangler sync
@@ -112,7 +116,8 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           DJANGO_SECRET_KEY: ${{ secrets.DJANGO_SECRET_KEY }}
-        run: printf '%s' "$DJANGO_SECRET_KEY" | wrangler secret put DJANGO_SECRET_KEY --config wrangler.jsonc
+        run: |
+          printf '%s' "$DJANGO_SECRET_KEY" | wrangler secret put DJANGO_SECRET_KEY --config wrangler.jsonc
 
       - name: Upload optional AI secrets
         env:
@@ -122,9 +127,17 @@ jobs:
           AI_API_KEY: ${{ secrets.AI_API_KEY }}
           AI_MODEL: ${{ secrets.AI_MODEL }}
         run: |
-          if [ -n "$AI_API_BASE_URL" ]; then printf '%s' "$AI_API_BASE_URL" | wrangler secret put AI_API_BASE_URL --config wrangler.jsonc; fi
-          if [ -n "$AI_API_KEY" ]; then printf '%s' "$AI_API_KEY" | wrangler secret put AI_API_KEY --config wrangler.jsonc; fi
-          if [ -n "$AI_MODEL" ]; then printf '%s' "$AI_MODEL" | wrangler secret put AI_MODEL --config wrangler.jsonc; fi
+          if [ -n "$AI_API_BASE_URL" ]; then
+            printf '%s' "$AI_API_BASE_URL" | wrangler secret put AI_API_BASE_URL --config wrangler.jsonc
+          fi
+
+          if [ -n "$AI_API_KEY" ]; then
+            printf '%s' "$AI_API_KEY" | wrangler secret put AI_API_KEY --config wrangler.jsonc
+          fi
+
+          if [ -n "$AI_MODEL" ]; then
+            printf '%s' "$AI_MODEL" | wrangler secret put AI_MODEL --config wrangler.jsonc
+          fi
 
       - name: Deploy Python Worker and frontend assets
         env:

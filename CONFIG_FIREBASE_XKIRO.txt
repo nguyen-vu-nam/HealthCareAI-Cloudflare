@@ -1,0 +1,19 @@
+ĐÃ KHÔI PHỤC CẤU HÌNH TỪ SOURCE GỐC
+
+AI:
+- Nhà cung cấp: XKiro
+- API base URL: https://api.xkiro.com/v1
+- Model trong file backend/.env gốc: cohere/command-a-plus
+- AI_API_KEY được chép từ backend/.env của source gốc vào backend/.env và .dev.vars.
+
+Firebase Web Push:
+- frontend/.env được tạo từ frontend/.env của source gốc.
+- backend/firebase-service-account.json được chép từ source gốc.
+- frontend/public/firebase-messaging-sw.js đã có cấu hình Firebase tương ứng.
+
+LƯU Ý:
+- frontend/.env dùng khi build/chạy Vite.
+- backend/.env dùng khi chạy Django độc lập.
+- .dev.vars dùng cho Wrangler local Worker.
+- Khi deploy Worker thật, cần cấu hình AI_API_BASE_URL, AI_API_KEY, AI_MODEL và DJANGO_SECRET_KEY trong Cloudflare.
+- backend/health/push.py hiện chủ động từ chối gửi FCM khi chạy Cloudflare Worker. Có đủ credentials chưa đồng nghĩa Worker đã gửi push; cần tích hợp FCM HTTP v1 cho Worker.

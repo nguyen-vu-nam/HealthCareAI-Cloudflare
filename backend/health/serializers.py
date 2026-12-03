@@ -52,4 +52,4 @@ class ReminderSerializer(serializers.ModelSerializer):
 class DailyGoalSerializer(serializers.ModelSerializer):
     class Meta:
         model = DailyGoal
-        fields = ("water_target_ml", "sleep_target_hours", "activity_target_minutes", "alert_time")
+        fields = ("water_ml", "sleep_hours", "activity_minutes", "alert_time")

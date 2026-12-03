@@ -2,11 +2,11 @@ import { useEffect, useRef, useState } from 'react'
 import {
   Activity, Bell, Bot, ChevronLeft, ChevronRight, Droplets, Footprints, HeartPulse,
   LayoutDashboard, LogIn, Menu, MoonStar, Settings, ShieldCheck, Sparkles, UserRound,
-  X, ArrowRight, Send, Plus, LogOut, Moon, Sun, GlassWater, CalendarDays, Clock3
+  X, ArrowRight, Send, Plus, LogOut, Moon, Sun, GlassWater, CalendarDays, Clock3, Trash2, MessageCircle
 } from 'lucide-react'
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { api, clearTokens, getToken, login, register } from './api'
-import { enablePushNotifications } from './firebase'
+import { enablePushNotifications, getExistingPushToken } from './firebase'
 
 type Page = 'dashboard'|'profile'|'water'|'sleep'|'activity'|'reminders'|'chat'|'settings'
 const nav:{id:Page;label:string;icon:any}[] = [
@@ -23,7 +23,10 @@ export default function App(){
   const [page,setPage] = useState<Page>('dashboard')
   const [mobile,setMobile] = useState(false)
   const [expanded,setExpanded] = useState(false)
-  const [dark,setDark] = useState(true)
+  const [dark,setDark] = useState(()=>{
+    const saved = localStorage.getItem('healthcare_ai_theme')
+    return saved === null ? true : saved === 'dark'
+  })
   const [authPage,setAuthPage] = useState<'login'|'register'|null>(null)
   const [username,setUsername] = useState(()=>localStorage.getItem('healthcare_ai_username') || '')
   const [email,setEmail] = useState('')
@@ -31,6 +34,19 @@ export default function App(){
   const [fullName,setFullName] = useState('')
   const [error,setError] = useState('')
   const [notice,setNotice] = useState('')
+
+  // Lưu lựa chọn giao diện, giữ nguyên sau khi tải lại trang.
+  useEffect(()=>{
+    localStorage.setItem('healthcare_ai_theme', dark ? 'dark' : 'light')
+  },[dark])
+
+  // Tự động ẩn thông báo sau 5 giây.
+  useEffect(()=>{
+    if (!notice) return
+    const timer = window.setTimeout(()=>setNotice(''), 5000)
+    return ()=>window.clearTimeout(timer)
+  },[notice])
+
   const [profile,setProfile] = useState<any>({})
   const [dashboard,setDashboard] = useState<any>(null)
   const [water,setWater] = useState<any[]>([])
@@ -44,6 +60,9 @@ export default function App(){
   const [chatText,setChatText] = useState('')
   const [chatLoading,setChatLoading] = useState(false)
   const chatThreadRef = useRef<HTMLDivElement|null>(null)
+  const floatingChatThreadRef = useRef<HTMLDivElement|null>(null)
+  const [floatingChatOpen,setFloatingChatOpen] = useState(false)
+  const [deletingReminder,setDeletingReminder] = useState<number|null>(null)
   const [chatMessages,setChatMessages] = useState<{role:string;text:string}[]>([{role:'ai',text:'Xin chào! Tôi là trợ lý HealthCare AI. Bạn muốn tìm hiểu điều gì về sức khỏe hôm nay?'}])
   const [reminderTitle,setReminderTitle] = useState('Uống nước')
   const [reminderTime,setReminderTime] = useState('09:00')
@@ -54,6 +73,45 @@ export default function App(){
 
   useEffect(()=>{setMobile(window.matchMedia('(max-width: 760px)').matches)},[])
   useEffect(()=>{if(authenticated) loadAll()},[authenticated])
+
+  useEffect(()=>{
+    const handleAuthExpired = () => {
+      setAuthenticated(false)
+      setExpanded(false)
+      setPage('dashboard')
+      setNotice('Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.')
+    }
+
+    window.addEventListener('hc:auth-expired', handleAuthExpired)
+    return () => window.removeEventListener('hc:auth-expired', handleAuthExpired)
+  }, [])
+
+
+  // Tự đăng ký lại FCM khi đăng nhập nếu trình duyệt đã cấp quyền.
+  // Không gọi requestPermission nên không hiện hộp thoại hỏi lại.
+  useEffect(()=>{
+    if(!authenticated) return
+    let cancelled = false
+
+    const syncPushToken = async () => {
+      try {
+        const token = await getExistingPushToken()
+        if (!token || cancelled) return
+
+        await api('/push/register/', {
+          method: 'POST',
+          body: JSON.stringify({token, user_agent: navigator.userAgent})
+        })
+
+        if (!cancelled) setPushEnabled(true)
+      } catch (error) {
+        console.warn('Không thể đồng bộ FCM token:', error)
+      }
+    }
+
+    syncPushToken()
+    return () => { cancelled = true }
+  }, [authenticated])
   useEffect(()=>{
     if(!authenticated) return
     let cancelled = false
@@ -119,22 +177,105 @@ export default function App(){
     finally{setGoalSaving(false)}
   }
   function logout(){clearTokens();setAuthenticated(false);setExpanded(false);setPage('dashboard')}
-  async function saveProfile(e:React.FormEvent){
+
+  async function saveProfile(e: React.FormEvent) {
     e.preventDefault()
-    try{const p=await api('/profile/',{method:'PATCH',body:JSON.stringify(profile)});setProfile(p);setNotice('Đã lưu hồ sơ');loadAll()}catch(e:any){setNotice(e.message)}
+    try {
+      const p = await api('/profile/', {
+        method: 'PATCH',
+        body: JSON.stringify(profile)
+      })
+      setProfile(p)
+
+      const weight = Number(p.weight_kg)
+      const height = Number(p.height_cm)
+      const bmiValue = weight > 0 && height > 0
+        ? weight / ((height / 100) ** 2)
+        : null
+
+      const bmiLabel = bmiValue === null ? null
+        : bmiValue < 18.5 ? 'Thiếu cân'
+        : bmiValue < 25 ? 'Khoảng bình thường'
+        : bmiValue < 30 ? 'Thừa cân'
+        : 'Béo phì'
+
+      setDashboard((prev: any) => ({
+        ...prev,
+        bmi: bmiValue === null ? null : Number(bmiValue.toFixed(2)),
+        bmi_label: bmiLabel,
+        water_target_ml: weight > 0 ? Math.round(weight * 35) : null
+      }))
+
+      setNotice('Đã lưu hồ sơ')
+    } catch (e: any) {
+      setNotice(e.message)
+    }
   }
-  async function addWater(e:React.FormEvent){
+
+
+  async function addWater(e: React.FormEvent) {
     e.preventDefault()
-    try{await api('/water-logs/',{method:'POST',body:JSON.stringify({amount_ml:Number(amount),recorded_at:new Date().toISOString()})});setAmount('250');setNotice('Đã ghi nhận nước uống');loadAll()}catch(e:any){setNotice(e.message)}
+    try {
+      const created = await api('/water-logs/', {
+        method: 'POST',
+        body: JSON.stringify({
+          amount_ml: Number(amount),
+          recorded_at: new Date().toISOString()
+        })
+      })
+
+      setWater(prev => [created, ...prev])
+      setAmount('250')
+
+      const d = await api('/dashboard/')
+      setDashboard(d)
+
+      setNotice('Đã ghi nhận nước uống')
+    } catch (e: any) {
+      setNotice(e.message)
+    }
   }
-  async function addSleep(e:React.FormEvent){
+
+
+  async function addSleep(e: React.FormEvent) {
     e.preventDefault()
-    try{await api('/sleep-logs/',{method:'POST',body:JSON.stringify({sleep_hours:Number(sleepHours),sleep_date:new Date().toISOString().slice(0,10)})});setNotice('Đã lưu nhật ký giấc ngủ');loadAll()}catch(e:any){setNotice(e.message)}
+    try {
+      const created = await api('/sleep-logs/', {
+        method: 'POST',
+        body: JSON.stringify({
+          sleep_hours: Number(sleepHours),
+          sleep_date: new Date().toISOString().slice(0, 10)
+        })
+      })
+
+      setSleep(prev => [created, ...prev])
+      setSleepHours('7')
+      setNotice('Đã lưu nhật ký giấc ngủ')
+    } catch (e: any) {
+      setNotice(e.message)
+    }
   }
-  async function addActivity(e:React.FormEvent){
+
+
+  async function addActivity(e: React.FormEvent) {
     e.preventDefault()
-    try{await api('/activity-logs/',{method:'POST',body:JSON.stringify({activity_type:activityType,duration_minutes:Number(minutes),activity_date:new Date().toISOString().slice(0,10)})});setNotice('Đã lưu hoạt động');loadAll()}catch(e:any){setNotice(e.message)}
+    try {
+      const created = await api('/activity-logs/', {
+        method: 'POST',
+        body: JSON.stringify({
+          activity_type: activityType,
+          duration_minutes: Number(minutes),
+          activity_date: new Date().toISOString().slice(0, 10)
+        })
+      })
+
+      setActivities(prev => [created, ...prev])
+      setNotice('Đã lưu hoạt động')
+    } catch (e: any) {
+      setNotice(e.message)
+    }
   }
+
   async function enableDeviceNotifications(){
     setPushBusy(true)
     try{
@@ -151,10 +292,40 @@ export default function App(){
       setNotice('Đã gửi thông báo thử nghiệm. Kiểm tra điện thoại nhé.')
     }catch(e:any){setNotice(e.message)}
   }
-  async function addReminder(e:React.FormEvent){
+
+  async function addReminder(e: React.FormEvent) {
     e.preventDefault()
-    try{await api('/reminders/',{method:'POST',body:JSON.stringify({title:reminderTitle,reminder_type:'general',reminder_time:reminderTime,repeat_daily:true,enabled:true})});setNotice('Đã tạo nhắc nhở');loadAll()}catch(e:any){setNotice(e.message)}
+    try {
+      const created = await api('/reminders/', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: reminderTitle,
+          reminder_type: 'general',
+          reminder_time: reminderTime,
+          repeat_daily: true,
+          enabled: true
+        })
+      })
+
+      setReminders(prev => [created, ...prev])
+      setNotice('Đã tạo nhắc nhở')
+    } catch (e: any) {
+      setNotice(e.message)
+    }
   }
+
+  async function deleteReminder(id:number){
+    if(!window.confirm('Bạn có chắc muốn xóa nhắc nhở này không?')) return
+    setDeletingReminder(id)
+    try{
+      await api(`/reminders/${id}/`,{method:'DELETE'})
+      setReminders(prev=>prev.filter(item=>item.id!==id))
+      setNotice('Đã xóa nhắc nhở')
+    }catch(e:any){
+      setNotice(e.message||'Không thể xóa nhắc nhở')
+    }finally{setDeletingReminder(null)}
+  }
+
   async function sendChat(e:React.FormEvent){
     e.preventDefault();if(!chatText.trim()||chatLoading)return
     const q=chatText.trim();setChatMessages(m=>[...m,{role:'user',text:q}]);setChatText('');setChatLoading(true)
@@ -165,7 +336,11 @@ export default function App(){
       setChatMessages(m=>[...m,{role:'ai',text:e.message||'Không thể kết nối trợ lý AI.'}])
     }finally{setChatLoading(false)}
   }
-  useEffect(()=>{if(page==='chat'&&chatThreadRef.current)chatThreadRef.current.scrollTo({top:chatThreadRef.current.scrollHeight,behavior:'smooth'})},[page,chatMessages,chatLoading])
+  useEffect(()=>{
+    const scrollToBottom=(node:HTMLDivElement|null)=>node?.scrollTo({top:node.scrollHeight,behavior:'smooth'})
+    if(page==='chat') scrollToBottom(chatThreadRef.current)
+    if(floatingChatOpen) scrollToBottom(floatingChatThreadRef.current)
+  },[page,chatMessages,chatLoading,floatingChatOpen])
   const totalWater = water.reduce((n,x)=>n+x.amount_ml,0)
   const bmi = profile.weight_kg && profile.height_cm ? (profile.weight_kg/((profile.height_cm/100)**2)).toFixed(2) : dashboard?.bmi ?? '--'
   const waterTarget = dashboard?.water_target_ml || (profile.weight_kg ? profile.weight_kg*35 : 2000)
@@ -214,20 +389,23 @@ export default function App(){
         {notice&&<div className="notice" onClick={()=>setNotice('')}>{notice}<button><X size={15}/></button></div>}
         {page==='dashboard'&&<><div className="welcome-row"><div><span className="eyebrow">HEALTH OVERVIEW</span><h1>Tổng quan sức khỏe</h1><p>Theo dõi các chỉ số và thói quen của bạn trong ngày.</p></div><span className="date-pill"><CalendarDays size={16}/> Hôm nay</span></div>
           <div className="stat-grid"><Stat icon={<Activity/>} label="Chỉ số BMI" value={String(bmi)} note={dashboard?.bmi_label||'Cần cập nhật hồ sơ'}/><Stat icon={<Droplets/>} label="Nước đã uống" value={`${totalWater.toLocaleString('vi-VN')} ml`} note={`Mục tiêu ${waterTarget} ml`}/><Stat icon={<MoonStar/>} label="Giấc ngủ gần nhất" value={`${sleep[0]?.sleep_hours??'--'} giờ`} note="Theo nhật ký đã ghi"/><Stat icon={<Footprints/>} label="Vận động gần nhất" value={`${activities[0]?.duration_minutes??0} phút`} note="Thời lượng hoạt động"/></div>
-          <div className="content-grid"><section className="panel chart-panel"><div className="panel-heading"><div><h3>Thống kê lượng nước</h3><p>Tổng hợp theo 7 ngày gần nhất</p></div><span className="soft-tag">7 ngày</span></div><div className="chart-wrap"><ResponsiveContainer width="100%" height="100%"><BarChart data={dashboard?.daily_data?.map((x:any)=>({day:new Date(x.date).toLocaleDateString('vi-VN',{weekday:'short'}),water:x.total_water_ml}))||sampleChart}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--line)"/><XAxis dataKey="day" axisLine={false} tickLine={false}/><YAxis axisLine={false} tickLine={false}/><Tooltip/><Bar dataKey="water" name="Nước uống" fill="#65A9F6" radius={[7,7,0,0]}/></BarChart></ResponsiveContainer></div></section>
+          <div className="content-grid"><section className="panel chart-panel"><div className="panel-heading"><div><h3>Thống kê lượng nước</h3><p>Tổng hợp theo 7 ngày gần nhất</p></div><span className="soft-tag">7 ngày</span></div><div className="chart-wrap"><ResponsiveContainer width="100%" height="100%" minWidth={0}><BarChart data={dashboard?.daily_data?.map((x:any)=>({day:new Date(x.date).toLocaleDateString('vi-VN',{weekday:'short'}),water:x.total_water_ml}))||sampleChart}><CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--line)"/><XAxis dataKey="day" axisLine={false} tickLine={false}/><YAxis axisLine={false} tickLine={false}/><Tooltip/><Bar dataKey="water" name="Nước uống" fill="#65A9F6" radius={[7,7,0,0]}/></BarChart></ResponsiveContainer></div></section>
           <section className="panel quick-panel"><div className="panel-heading"><div><h3>Truy cập nhanh</h3><p>Ghi nhận hoạt động hằng ngày</p></div></div>{[['water','Uống nước',Droplets],['sleep','Giấc ngủ',MoonStar],['activity','Vận động',Footprints],['chat','Hỏi trợ lý AI',Bot]].map(([id,label,Icon]:any)=><button className="quick-link" key={id} onClick={()=>setPage(id)}><span><Icon size={18}/>{label}</span><ChevronRight size={17}/></button>)}</section></div>
         </>}
         {page==='profile'&&<section className="panel form-panel"><div className="panel-heading"><div><h3>Hồ sơ sức khỏe</h3><p>Thông tin cá nhân và chỉ số cơ thể</p></div></div><form onSubmit={saveProfile} className="form-grid"><label>Họ và tên<input value={profile.full_name||''} onChange={e=>setProfile({...profile,full_name:e.target.value})}/></label><label>Ngày sinh<input type="date" value={profile.birth_date||''} onChange={e=>setProfile({...profile,birth_date:e.target.value})}/></label><label>Giới tính<select value={profile.gender||''} onChange={e=>setProfile({...profile,gender:e.target.value})}><option value="">Chọn giới tính</option><option value="Nam">Nam</option><option value="Nữ">Nữ</option><option value="Khác">Khác</option></select></label><label>Chiều cao (cm)<input type="number" min="1" value={profile.height_cm||''} onChange={e=>setProfile({...profile,height_cm:e.target.value})}/></label><label>Cân nặng (kg)<input type="number" min="1" step=".1" value={profile.weight_kg||''} onChange={e=>setProfile({...profile,weight_kg:e.target.value})}/></label><div className="form-actions"><button className="btn btn-primary">Lưu hồ sơ</button></div></form></section>}
         {page==='water'&&<div className="two-col"><section className="panel form-panel"><h3>Ghi nhận nước uống</h3><p className="muted">Thêm lượng nước bạn vừa uống.</p><form onSubmit={addWater}><label>Lượng nước (ml)<input type="number" min="1" value={amount} onChange={e=>setAmount(e.target.value)}/></label><button className="btn btn-primary"><Plus size={17}/> Lưu bản ghi</button></form><div className="water-progress"><b>{totalWater.toLocaleString('vi-VN')} / {waterTarget} ml</b><div><span style={{width:`${Math.min(100,totalWater/waterTarget*100)}%`}}/></div></div></section><section className="panel"><h3>Lịch sử uống nước</h3>{water.slice(0,8).map(x=><div className="list-row" key={x.id}><span className="list-icon"><GlassWater/></span><div><b>{x.amount_ml} ml</b><small>{new Date(x.recorded_at).toLocaleString('vi-VN')}</small></div></div>)}{!water.length&&<Empty text="Chưa có bản ghi nước uống."/>}</section></div>}
         {page==='sleep'&&<div className="two-col"><section className="panel form-panel"><h3>Ghi nhận giấc ngủ</h3><form onSubmit={addSleep}><label>Thời lượng ngủ (giờ)<input type="number" min=".5" max="24" step=".5" value={sleepHours} onChange={e=>setSleepHours(e.target.value)}/></label><button className="btn btn-primary"><Plus size={17}/> Lưu nhật ký</button></form></section><section className="panel"><h3>Lịch sử giấc ngủ</h3>{sleep.map(x=><div className="list-row" key={x.id}><span className="list-icon purple"><MoonStar/></span><div><b>{x.sleep_hours} giờ</b><small>{x.sleep_date}</small></div></div>)}{!sleep.length&&<Empty text="Chưa có nhật ký giấc ngủ."/>}</section></div>}
         {page==='activity'&&<div className="two-col"><section className="panel form-panel"><h3>Ghi nhận hoạt động</h3><form onSubmit={addActivity}><label>Loại hoạt động<select value={activityType} onChange={e=>setActivityType(e.target.value)}><option value="walking">Đi bộ</option><option value="running">Chạy bộ</option><option value="cycling">Đạp xe</option><option value="gym">Tập gym</option><option value="yoga">Yoga</option><option value="swimming">Bơi lội</option></select></label><label>Thời lượng (phút)<input type="number" min="1" value={minutes} onChange={e=>setMinutes(e.target.value)}/></label><button className="btn btn-primary"><Plus size={17}/> Lưu hoạt động</button></form></section><section className="panel"><h3>Lịch sử vận động</h3>{activities.map(x=><div className="list-row" key={x.id}><span className="list-icon orange"><Footprints/></span><div><b>{x.duration_minutes} phút</b><small>{x.activity_date} · {x.activity_type}</small></div></div>)}{!activities.length&&<Empty text="Chưa có hoạt động."/>}</section></div>}
-        {page==='reminders'&&<div className="two-col"><section className="panel form-panel"><h3>Tạo nhắc nhở</h3><form onSubmit={addReminder}><label>Tên nhắc nhở<input value={reminderTitle} onChange={e=>setReminderTitle(e.target.value)}/></label><label>Thời gian (24 giờ, HH:mm)<input type="text" inputMode="numeric" placeholder="Ví dụ: 14:30" pattern="^([01]?[0-9]|2[0-3]):[0-5][0-9]$" maxLength={5} value={reminderTime} onChange={e=>setReminderTime(e.target.value.replace(/[^0-9:]/g,'').slice(0,5))} required/><small className="muted">Nhập từ 00:00 đến 23:59 theo giờ Việt Nam.</small></label><button className="btn btn-primary"><Plus size={17}/> Tạo nhắc nhở</button></form><div className="push-setup">
+        {page==='reminders'&&<div className="two-col"><section className="panel form-panel"><h3>Tạo nhắc nhở</h3><form onSubmit={addReminder}><label>Tên nhắc nhở<input value={reminderTitle} onChange={e=>setReminderTitle(e.target.value)}/></label><label>Thời gian (24 giờ, HH:mm)<input type="text" inputMode="numeric" placeholder="Ví dụ: 14:30" pattern="^([01]?[0-9]|2[0-3]):[0-5][0-9]$" maxLength={5} value={reminderTime} onChange={e=>{
+  const digits=e.target.value.replace(/\D/g,'').slice(0,4);
+  setReminderTime(digits.length>2 ? digits.slice(0,2)+':'+digits.slice(2) : digits);
+}} required/><small className="muted">Nhập từ 00:00 đến 23:59 theo giờ Việt Nam.</small></label><button className="btn btn-primary"><Plus size={17}/> Tạo nhắc nhở</button></form><div className="push-setup">
   <h4><Bell size={17}/> Thông báo trên thiết bị</h4>
   <p className="muted">Bật thông báo cho máy tính hoặc điện thoại. Trình duyệt cần được cấp quyền; truy cập từ thiết bị khác trong mạng LAN cần HTTPS để bật Web Push.</p>
   <button type="button" className="btn btn-primary" disabled={pushBusy} onClick={enableDeviceNotifications}>{pushBusy?'Đang đăng ký...':pushEnabled?'Đăng ký/cập nhật thiết bị':'Bật thông báo trên thiết bị'}</button>
   {pushEnabled&&<button type="button" className="btn btn-outline" onClick={sendTestNotification}>Gửi thông báo thử</button>}
 </div>
-<p className="muted">Lịch nhắc được lưu trong SQLite. Tiến trình reminder worker trên server phải luôn chạy để gửi đúng giờ.</p></section><section className="panel"><h3>Danh sách nhắc nhở</h3>{reminders.map(x=><div className="list-row" key={x.id}><span className="list-icon"><Bell/></span><div><b>{x.title}</b><small>{x.reminder_time} · {x.enabled?'Đang bật':'Đã tắt'}</small></div></div>)}{!reminders.length&&<Empty text="Chưa có nhắc nhở."/>}</section></div>}
+</section><section className="panel"><h3>Danh sách nhắc nhở</h3>{reminders.map(x=><div className="list-row reminder-list-row" key={x.id}><span className="list-icon"><Bell/></span><div className="reminder-list-info"><b>{x.title}</b><small>{x.reminder_time} · {x.enabled?'Đang bật':'Đã tắt'}</small></div><button type="button" className="reminder-delete-btn" title="Xóa nhắc nhở" aria-label={`Xóa nhắc nhở ${x.title}`} disabled={deletingReminder===x.id} onClick={()=>deleteReminder(x.id)}><Trash2 size={17}/></button></div>)}{!reminders.length&&<Empty text="Chưa có nhắc nhở."/>}</section></div>}
         {page==='chat'&&<section className="panel chat-panel"><div className="chat-panel-head"><span className="bot-avatar chat-bot-avatar"><Bot/></span><div><b>HealthCare AI</b><small>Trợ lý kiến thức sức khỏe phổ thông</small></div><span className="online-label">● Sẵn sàng</span></div><div className="chat-thread" ref={chatThreadRef}>{chatMessages.map((m,i)=><div className={`message-row ${m.role==='user'?'from-user-row':''}`} key={i}>{m.role!=='user'&&<span className="message-avatar"><Bot size={17}/></span>}<div className={`message ${m.role==='user'?'from-user':'from-ai'}`}>{m.text}</div></div>)}{chatLoading&&<div className="message-row"><span className="message-avatar"><Bot size={17}/></span><div className="message typing-bubble" aria-label="AI đang trả lời"><span/><span/><span/></div></div>}</div><form className="chat-compose" onSubmit={sendChat}><input value={chatText} onChange={e=>setChatText(e.target.value)} placeholder="Nhập câu hỏi về sức khỏe..." disabled={chatLoading}/><button className="send-btn" disabled={chatLoading||!chatText.trim()} aria-label="Gửi câu hỏi"><Send size={18}/></button></form><p className="muted chat-disclaimer">Thông tin chỉ mang tính tham khảo, không thay thế chẩn đoán hoặc tư vấn y tế.</p></section>}
         {page==='settings'&&<div className="settings-layout">
           <section className="settings-intro"><span className="eyebrow">PERSONAL HEALTH SETTINGS</span><h1>Cài đặt cá nhân</h1><p>Thiết lập mục tiêu mỗi ngày để HealthCare AI theo dõi tiến độ và nhắc nhở phù hợp.</p></section>
@@ -283,6 +461,18 @@ export default function App(){
         </div>}
       </main>
     </div>
+    {authenticated&&<div className={`floating-chat ${floatingChatOpen?'is-open':''}`}>
+      {floatingChatOpen&&<section className="floating-chat-window" aria-label="Chat nhanh HealthCare AI">
+        <div className="floating-chat-header"><span className="bot-avatar chat-bot-avatar"><Bot size={20}/></span><div><b>HealthCare AI</b><small>Trò chuyện đồng bộ</small></div><button type="button" onClick={()=>setFloatingChatOpen(false)} aria-label="Thu nhỏ cửa sổ chat"><X size={19}/></button></div>
+        <div className="floating-chat-thread" ref={floatingChatThreadRef}>
+          {chatMessages.map((m,i)=><div className={`message-row ${m.role==='user'?'from-user-row':''}`} key={`floating-${i}`}>{m.role!=='user'&&<span className="message-avatar"><Bot size={15}/></span>}<div className={`message ${m.role==='user'?'from-user':'from-ai'}`}>{m.text}</div></div>)}
+          {chatLoading&&<div className="message-row"><span className="message-avatar"><Bot size={15}/></span><div className="message typing-bubble"><span/><span/><span/></div></div>}
+        </div>
+        <form className="floating-chat-compose" onSubmit={sendChat}><input value={chatText} onChange={e=>setChatText(e.target.value)} placeholder="Nhập tin nhắn..." disabled={chatLoading}/><button className="send-btn" disabled={chatLoading||!chatText.trim()} aria-label="Gửi tin nhắn"><Send size={17}/></button></form>
+        <button type="button" className="floating-chat-full" onClick={()=>{setPage('chat');setFloatingChatOpen(false)}}>Mở khung chat đầy đủ <ArrowRight size={14}/></button>
+      </section>}
+      <button type="button" className="floating-chat-launcher" onClick={()=>setFloatingChatOpen(v=>!v)} aria-label={floatingChatOpen?'Thu nhỏ chat AI':'Mở chat AI'} title={floatingChatOpen?'Thu nhỏ chat AI':'Chat với HealthCare AI'}>{floatingChatOpen?<X size={24}/>:<MessageCircle size={25}/>}</button>
+    </div>}
   </div>
 }
 

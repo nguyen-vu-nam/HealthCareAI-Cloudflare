@@ -38,6 +38,7 @@ if not SECRET_KEY:
 AI_API_BASE_URL = setting("AI_API_BASE_URL", "")
 AI_API_KEY = setting("AI_API_KEY", "")
 AI_MODEL = setting("AI_MODEL", "cohere/command-a-plus")
+DB_MIGRATION_TOKEN = setting("DB_MIGRATION_TOKEN", "")
 DEBUG = setting("DJANGO_DEBUG", "false" if IS_CLOUDFLARE else "true").lower() == "true"
 _default_hosts = ".workers.dev" if IS_CLOUDFLARE else "127.0.0.1,localhost,0.0.0.0,*"
 ALLOWED_HOSTS = [x.strip() for x in setting("DJANGO_ALLOWED_HOSTS", _default_hosts).split(",") if x.strip()]
@@ -77,7 +78,7 @@ if IS_CLOUDFLARE:
     DATABASES = {
         "default": {
             "ENGINE": "django_cf.db.backends.d1",
-            "CLOUDFLARE_BINDING": "DB",
+            "CLOUDFLARE_BINDING": setting("DJANGO_DB_BINDING", "DB"),
         }
     }
 else:
@@ -127,3 +128,27 @@ if IS_CLOUDFLARE:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
     SECURE_REFERRER_POLICY = "strict-origin-when-cross-origin"
     X_FRAME_OPTIONS = "DENY"
+
+
+# Cloudflare Worker / Django error logging
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+        },
+    },
+    "loggers": {
+        "django": {
+            "handlers": ["console"],
+            "level": "ERROR",
+            "propagate": False,
+        },
+        "django.request": {
+            "handlers": ["console"],
+            "level": "ERROR",
+            "propagate": False,
+        },
+    },
+}

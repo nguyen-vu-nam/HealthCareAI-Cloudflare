@@ -34,6 +34,7 @@ Bắt buộc:
 - `CLOUDFLARE_API_TOKEN`: API token giới hạn đúng Cloudflare account, tối thiểu có quyền Workers Scripts:Edit và quyền Account Settings:Read theo yêu cầu Wrangler. Chỉ cấp D1:Edit nếu sau này workflow được bổ sung bước chạy migration D1.
 - `CLOUDFLARE_ACCOUNT_ID`: `6845e8618c7afb007b39ff5e46bd2aee` (đã gắn trong cấu hình hiện tại; secret giúp Wrangler xác thực rõ ràng trong CI).
 - `DJANGO_SECRET_KEY`: chuỗi bí mật ngẫu nhiên dài, chỉ dùng cho Django production.
+- `DB_MIGRATION_TOKEN`: chuỗi bí mật ngẫu nhiên riêng, tối thiểu 32 ký tự; dùng để gọi endpoint khởi tạo migration D1. Không dùng lại mật khẩu hay API token khác.
 
 Tuỳ chọn cho chatbot:
 
@@ -51,9 +52,17 @@ Không đưa các giá trị trên vào source code hoặc commit lên GitHub. N
 
 Cách tách này giúp tránh deploy nhầm trước khi database có schema.
 
-## 5. D1 và trạng thái chức năng
+## 5. Khởi tạo D1 lần đầu
 
-D1 hiện vẫn là database mới, không import dữ liệu từ SQLite cũ. Workflow KHÔNG tự chạy migration. Các migration Django hiện nằm trong `backend/health/migrations/`; cần xác minh cách chuyển/chạy chúng tương thích `django-cf` và D1 trước khi bật deploy. Không chạy `wrangler d1 migrations apply` với thư mục migration mặc định nếu chưa có file SQL D1 tương ứng.
+D1 mới được khởi tạo bằng Django migration chạy bên trong Worker để Django nhận đúng binding `DB`. Không import dữ liệu từ SQLite cũ và không chạy `wrangler d1 migrations apply` với các file migration Python.
+
+1. Thêm đủ GitHub Actions secrets bắt buộc, bao gồm `DB_MIGRATION_TOKEN`.
+2. Chạy workflow thủ công với `deploy = true` để deploy Worker.
+3. Sau khi deploy thành công, gửi HTTP POST tới `https://healthcareai.<subdomain>.workers.dev/__ops/migrate/` với header `X-DB-Migration-Token` bằng PowerShell. Không đặt token trong URL.
+4. Kiểm tra JSON trả về `ok: true`, rồi kiểm tra D1 Console có các bảng Django và `health_*`.
+5. Sau khi migration thành công, xóa secret `DB_MIGRATION_TOKEN` khỏi Cloudflare Worker (Settings → Variables and Secrets) để khóa endpoint; nếu cần migration về sau, thêm token mới và deploy lại.
+
+Endpoint chỉ chấp nhận POST và so sánh token bí mật; khi token không tồn tại hoặc sai, endpoint trả 404. Nếu migration trả lỗi, KHÔNG gọi lại ngay vì D1 không hỗ trợ transaction/rollback; kiểm tra Worker logs và schema hiện tại trước.
 
 D1 backend của `django-cf` không hỗ trợ transaction thực sự; cần rà soát các luồng ghi nhiều bảng trước khi dùng production.
 

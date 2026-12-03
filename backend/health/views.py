@@ -1,4 +1,4 @@
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from django.contrib.auth import get_user_model
 from django.conf import settings
 from django.db.models import Sum, Avg
@@ -18,6 +18,27 @@ from .serializers import (
 )
 
 User = get_user_model()
+
+
+def _local_day_bounds(day):
+    """Return [start, end) datetimes for a local calendar day.
+
+    Range comparisons avoid Django's django_datetime_cast_date SQL function,
+    which is unavailable in Cloudflare D1.
+    """
+    current_tz = timezone.get_current_timezone()
+    next_day = day + timedelta(days=1)
+
+    start = timezone.make_aware(
+        datetime.combine(day, time.min),
+        current_tz,
+    )
+    end = timezone.make_aware(
+        datetime.combine(next_day, time.min),
+        current_tz,
+    )
+    return start, end
+
 
 class RegisterView(generics.CreateAPIView):
     queryset = User.objects.all()
@@ -67,6 +88,11 @@ def dashboard_view(request):
         end = date.fromisoformat(request.query_params.get("end_date", today.isoformat()))
         if start > end:
             return Response({"detail": "Ngày bắt đầu phải nhỏ hơn hoặc bằng ngày kết thúc."}, status=400)
+        if (end - start).days > 89:
+            return Response(
+                {"detail": "Khoảng thời gian thống kê tối đa là 90 ngày."},
+                status=400,
+            )
     except ValueError:
         return Response({"detail": "Định dạng ngày không hợp lệ. Dùng YYYY-MM-DD."}, status=400)
 
@@ -78,21 +104,46 @@ def dashboard_view(request):
         bmi_label = "Thiếu cân" if bmi < 18.5 else "Khoảng bình thường" if bmi < 25 else "Thừa cân" if bmi < 30 else "Béo phì"
     water_target = round(profile.weight_kg * 35) if profile.weight_kg else None
 
-    water_qs = WaterLog.objects.filter(user=request.user, recorded_at__date__gte=start, recorded_at__date__lte=end)
-    sleep_qs = SleepLog.objects.filter(user=request.user, sleep_date__gte=start, sleep_date__lte=end)
-    activity_qs = ActivityLog.objects.filter(user=request.user, activity_date__gte=start, activity_date__lte=end)
+    # D1 không hỗ trợ django_datetime_cast_date ổn định.
+    # Đọc dữ liệu trong cả khoảng thời gian bằng 3 truy vấn, sau đó nhóm
+    # theo ngày trong Python thay vì chạy 3 aggregate cho từng ngày (21 truy vấn/7 ngày).
+    range_start, _ = _local_day_bounds(start)
+    _, range_end = _local_day_bounds(end)
+
+    water_by_day = {}
+    for item in WaterLog.objects.filter(
+        user=request.user,
+        recorded_at__gte=range_start,
+        recorded_at__lt=range_end,
+    ).values_list("recorded_at", "amount_ml"):
+        recorded_at, amount_ml = item
+        local_day = timezone.localtime(recorded_at).date()
+        water_by_day[local_day] = water_by_day.get(local_day, 0) + amount_ml
+
+    sleep_totals = {}
+    sleep_counts = {}
+    for sleep_date, hours in SleepLog.objects.filter(
+        user=request.user, sleep_date__gte=start, sleep_date__lte=end
+    ).values_list("sleep_date", "sleep_hours"):
+        sleep_totals[sleep_date] = sleep_totals.get(sleep_date, 0) + hours
+        sleep_counts[sleep_date] = sleep_counts.get(sleep_date, 0) + 1
+
+    activity_by_day = {}
+    for activity_date, minutes in ActivityLog.objects.filter(
+        user=request.user, activity_date__gte=start, activity_date__lte=end
+    ).values_list("activity_date", "duration_minutes"):
+        activity_by_day[activity_date] = activity_by_day.get(activity_date, 0) + minutes
 
     daily = []
     cursor = start
     while cursor <= end:
-        water_total = water_qs.filter(recorded_at__date=cursor).aggregate(total=Sum("amount_ml"))["total"] or 0
-        sleep_value = sleep_qs.filter(sleep_date=cursor).aggregate(avg=Avg("sleep_hours"))["avg"]
-        activity_total = activity_qs.filter(activity_date=cursor).aggregate(total=Sum("duration_minutes"))["total"] or 0
+        count = sleep_counts.get(cursor, 0)
+        sleep_value = sleep_totals[cursor] / count if count else None
         daily.append({
             "date": cursor.isoformat(),
-            "total_water_ml": water_total,
+            "total_water_ml": water_by_day.get(cursor, 0),
             "sleep_hours": round(sleep_value, 1) if sleep_value is not None else None,
-            "activity_minutes": activity_total,
+            "activity_minutes": activity_by_day.get(cursor, 0),
         })
         cursor += timedelta(days=1)
 
@@ -135,11 +186,18 @@ def chat_history_view(request):
     if not conversation:
         return Response({"conversation_id": None, "messages": []})
 
+    # Chỉ tải 100 tin nhắn gần nhất để tránh response ngày càng lớn.
+    # Dữ liệu cũ vẫn được giữ nguyên trong D1, không bị xóa.
+    recent_messages = list(
+        conversation.messages.order_by("-created_at", "-id")[:100]
+    )
+    recent_messages.reverse()
+
     return Response({
         "conversation_id": conversation.id,
         "messages": [
             {"id": item.id, "role": item.role, "text": item.content, "created_at": item.created_at}
-            for item in conversation.messages.all()
+            for item in recent_messages
         ],
     })
 
@@ -197,13 +255,27 @@ def chat_view(request):
             "Thừa cân" if bmi < 30 else "Béo phì"
         )
 
-    water_by_day = []
-    for day_offset in range(7):
-        day = recent + timedelta(days=day_offset)
-        total = WaterLog.objects.filter(
-            user=request.user, recorded_at__date=day
-        ).aggregate(total=Sum("amount_ml"))["total"] or 0
-        water_by_day.append(total)
+    # Một truy vấn lấy dữ liệu 7 ngày, thay vì 7 truy vấn aggregate riêng.
+    # Dùng khoảng datetime để tương thích D1, không dùng TruncDate/cast date.
+    recent_start, _ = _local_day_bounds(recent)
+    _, today_end = _local_day_bounds(today)
+    water_totals_by_day = {}
+    water_rows = WaterLog.objects.filter(
+        user=request.user,
+        recorded_at__gte=recent_start,
+        recorded_at__lt=today_end,
+    ).values_list("recorded_at", "amount_ml")
+
+    for recorded_at, amount_ml in water_rows:
+        local_day = timezone.localtime(recorded_at).date()
+        water_totals_by_day[local_day] = (
+            water_totals_by_day.get(local_day, 0) + amount_ml
+        )
+
+    water_by_day = [
+        water_totals_by_day.get(recent + timedelta(days=day_offset), 0)
+        for day_offset in range(7)
+    ]
     days_with_water_logs = sum(1 for amount in water_by_day if amount > 0)
     avg_daily_water = (
         round(sum(water_by_day) / days_with_water_logs)
@@ -322,11 +394,25 @@ def register_push_device(request):
     user_agent = (request.data.get("user_agent") or "")[:500]
     if not token:
         return Response({"detail": "Thiếu FCM token."}, status=400)
-    # A token belongs to the most recently authenticated account on this browser.
+    # D1/SQLite không hỗ trợ SELECT FOR UPDATE.
+    # Tránh update_or_create() vì Django tự gọi select_for_update().
     PushDevice.objects.filter(token=token).exclude(user=request.user).delete()
-    device, _ = PushDevice.objects.update_or_create(
-        token=token, defaults={"user": request.user, "user_agent": user_agent, "active": True}
-    )
+
+    device = PushDevice.objects.filter(token=token).first()
+
+    if device:
+        device.user = request.user
+        device.user_agent = user_agent
+        device.active = True
+        device.save(update_fields=["user", "user_agent", "active", "updated_at"])
+    else:
+        device = PushDevice.objects.create(
+            token=token,
+            user=request.user,
+            user_agent=user_agent,
+            active=True,
+        )
+
     return Response({"registered": True, "device_id": device.id})
 
 
@@ -405,6 +491,6 @@ def daily_goal_view(request):
         "water_ml": goal.water_ml,
         "sleep_hours": goal.sleep_hours,
         "activity_minutes": goal.activity_minutes,
-        "alert_time": goal.alert_time.strftime("%H:%M"),
+        "alert_time": (goal.alert_time.strftime("%H:%M") if hasattr(goal.alert_time, "strftime") else str(goal.alert_time)[:5] if goal.alert_time is not None else ""),
         "updated_at": goal.updated_at,
     })
